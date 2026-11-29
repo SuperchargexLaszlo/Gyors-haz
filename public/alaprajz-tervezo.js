@@ -390,7 +390,9 @@
       ctx.font = "12px Inter,sans-serif";
       ctx.textBaseline = "top";
       ctx.fillText(z.area.toString().replace(".", ",") + " m²", c.x, c.y + 2);
-      if (!name) {
+      // A súgó csak a képernyőre kell; az exportált/nyomtatott képre nem
+      // (az export egy DOM-on kívüli vásznon készül).
+      if (!name && canvas.isConnected) {
         ctx.fillStyle = FAINT;
         ctx.font = "11px Inter,sans-serif";
         ctx.fillText("kattints ide az elnevezéshez", c.x, c.y + 18);
@@ -1771,14 +1773,44 @@
     });
   }
 
-  function fitView() {
-    var rooms = state.objects.filter(function (o) { return o.x !== undefined && o.w !== undefined; });
-    if (!rooms.length) { view.scale = 46; view.ox = canvas.clientWidth / 2; view.oy = canvas.clientHeight / 2; draw(); return; }
+  /* A teljes rajz kiterjedése méterben — MINDEN objektumtípussal.
+     Korábban csak a helyiség-téglalapok számítottak, így aki falakkal
+     rajzolt, annak az export a 0–10 × 0–8 m-es alapablakot vágta ki,
+     ami a rajznak csak a jobb alsó negyede volt (az origó a vászon
+     közepén indul). */
+  function planBounds() {
     var minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
-    rooms.forEach(function (o) {
-      minx = Math.min(minx, o.x); miny = Math.min(miny, o.y);
-      maxx = Math.max(maxx, o.x + o.w); maxy = Math.max(maxy, o.y + o.h);
+    function add(x0, y0, x1, y1) {
+      if (!isFinite(x0) || !isFinite(y0) || !isFinite(x1) || !isFinite(y1)) return;
+      minx = Math.min(minx, x0, x1); miny = Math.min(miny, y0, y1);
+      maxx = Math.max(maxx, x0, x1); maxy = Math.max(maxy, y0, y1);
+    }
+    state.objects.forEach(function (o) {
+      if (o.type === "wall") {
+        var t = (o.t || 0.3) / 2;
+        add(Math.min(o.x1, o.x2) - t, Math.min(o.y1, o.y2) - t, Math.max(o.x1, o.x2) + t, Math.max(o.y1, o.y2) + t);
+      } else if (o.type === "door" || o.type === "window") {
+        var L = o.len || 1;
+        add(o.x - L, o.y - L, o.x + L, o.y + L);
+      } else if (o.type === "furniture") {
+        var rot = ((o.rot || 0) % 360 + 360) % 360;
+        var swap = rot === 90 || rot === 270;
+        add(o.x, o.y, o.x + (swap ? o.h : o.w), o.y + (swap ? o.w : o.h));
+      } else if (o.type === "text") {
+        var tw = String(o.text || "Felirat").length * ((o.size || 14) / 14) * 0.13;
+        add(o.x, o.y - 0.25, o.x + tw, o.y + 0.25);
+      } else if (o.x !== undefined && o.w !== undefined) {
+        add(o.x, o.y, o.x + o.w, o.y + o.h);
+      }
     });
+    if (minx === Infinity) return null;
+    return { minx: minx, miny: miny, maxx: maxx, maxy: maxy };
+  }
+
+  function fitView() {
+    var bb = planBounds();
+    if (!bb) { view.scale = 46; view.ox = canvas.clientWidth / 2; view.oy = canvas.clientHeight / 2; draw(); return; }
+    var minx = bb.minx, miny = bb.miny, maxx = bb.maxx, maxy = bb.maxy;
     var pad = 1.2;
     var sx = canvas.clientWidth / (maxx - minx + pad * 2);
     var sy = canvas.clientHeight / (maxy - miny + pad * 2);
@@ -1792,15 +1824,8 @@
      7. EXPORT — PNG rajzfejléccel és léptékvonallal
      --------------------------------------------------------------- */
   function renderExport(scaleFactor) {
-    var rooms = state.objects.filter(function (o) { return o.x !== undefined && o.w !== undefined; });
-    var minx = 0, miny = 0, maxx = 10, maxy = 8;
-    if (rooms.length) {
-      minx = Infinity; miny = Infinity; maxx = -Infinity; maxy = -Infinity;
-      rooms.forEach(function (o) {
-        minx = Math.min(minx, o.x); miny = Math.min(miny, o.y);
-        maxx = Math.max(maxx, o.x + o.w); maxy = Math.max(maxy, o.y + o.h);
-      });
-    }
+    var bb = planBounds() || { minx: 0, miny: 0, maxx: 10, maxy: 8 };
+    var minx = bb.minx, miny = bb.miny, maxx = bb.maxx, maxy = bb.maxy;
     var pad = 1.4;
     var W = maxx - minx + pad * 2, H = maxy - miny + pad * 2;
     var px = clamp(Math.round(1100 * scaleFactor / W), 20, 200);
@@ -1887,7 +1912,13 @@
     if (kind === "print") {
       var w = window.open("");
       if (!w) { alert("Engedélyezd a felugró ablakot a nyomtatáshoz."); return; }
-      w.document.write('<title>Alaprajz</title><body style="margin:0"><img src="' + url + '" style="width:100%" onload="window.focus();window.print()">');
+      // A kép mindig egy lapra fér: szélességre ÉS magasságra is korlátozva,
+      // így az álló, hosszúkás alaprajz alja sem vágódik le.
+      w.document.write('<!doctype html><title>Alaprajz</title>' +
+        '<style>@page{margin:10mm}html,body{margin:0;height:100%}' +
+        'img{display:block;max-width:100%;max-height:100%;width:auto;height:auto;margin:0 auto}' +
+        '@media print{html,body{height:auto}img{max-height:260mm}}</style>' +
+        '<body><img src="' + url + '" onload="window.focus();window.print()"></body>');
       w.document.close();
     } else {
       var a = document.createElement("a");
